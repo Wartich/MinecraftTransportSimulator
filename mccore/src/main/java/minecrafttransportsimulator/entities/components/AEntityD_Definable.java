@@ -14,16 +14,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.UUID;
 
 import minecrafttransportsimulator.baseclasses.AnimationSwitchbox;
 import minecrafttransportsimulator.baseclasses.CameraSwitchbox;
 import minecrafttransportsimulator.baseclasses.ColorRGB;
 import minecrafttransportsimulator.baseclasses.ComputedVariable;
+import minecrafttransportsimulator.baseclasses.EntityManager;
 import minecrafttransportsimulator.baseclasses.Point3D;
+import minecrafttransportsimulator.baseclasses.RotationMatrix;
 import minecrafttransportsimulator.baseclasses.TransformationMatrix;
 import minecrafttransportsimulator.baseclasses.TextureOverlaySwitchbox;
 import minecrafttransportsimulator.blocks.components.ABlockBase.BlockMaterial;
 import minecrafttransportsimulator.entities.instances.APart;
+import minecrafttransportsimulator.entities.instances.EntityBullet;
 import minecrafttransportsimulator.entities.instances.EntityParticle;
 import minecrafttransportsimulator.entities.instances.EntityVehicleF_Physics;
 import minecrafttransportsimulator.entities.instances.PartSeat;
@@ -49,6 +53,9 @@ import minecrafttransportsimulator.mcinterface.IWrapperItemStack;
 import minecrafttransportsimulator.mcinterface.IWrapperNBT;
 import minecrafttransportsimulator.mcinterface.IWrapperPlayer;
 import minecrafttransportsimulator.mcinterface.InterfaceManager;
+import minecrafttransportsimulator.packets.components.PacketRadarSync;
+import minecrafttransportsimulator.packets.components.PacketRadarSync.MissileLockData;
+import minecrafttransportsimulator.packets.components.PacketRadarSync.RadarContactData;
 import minecrafttransportsimulator.packets.instances.PacketEntityInteractGUI;
 import minecrafttransportsimulator.packloading.PackParser;
 import minecrafttransportsimulator.rendering.AModelParser;
@@ -190,8 +197,26 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
     public AItemPack<? extends AJSONItem> lastOpenedItem;
 
     //Radar lists.  Only updated once a tick.  Created when first requested via animations.
-    public final List<EntityVehicleF_Physics> aircraftOnRadar = new ArrayList<>();
-    public final List<EntityVehicleF_Physics> groundersOnRadar = new ArrayList<>();
+	//Uses AEntityB_Existing to allow both real entities (server) and RemoteEntityStub (client).
+    public final List<AEntityB_Existing> aircraftOnRadar = new ArrayList<>();
+    public final List<AEntityB_Existing> groundersOnRadar = new ArrayList<>();
+
+    //Client-side stub lists for entities outside render distance.
+    //These are synced from server to client and cleaned up after 20 ticks (1 second) of no updates.
+
+    //Stubs for radars that are tracking this entity
+    //Used for radar_X_detected/distance/direction variables.
+    public final List<RemoteEntityStub> radarsTrackingStubs = new ArrayList<>();
+
+    //Stubs for missiles incoming toward this entity
+    //Used for missile_* variables.
+    public final List<RemoteEntityStub> missilesIncomingStubs = new ArrayList<>();
+    public int gunsLockedOnCount = 0;
+    
+    //Stubs for missiles with full rendering data (position, motion, orientation, bulletItem)
+    //Used for rendering fake bullets on client side for isLongRange missiles beyond render distance.
+    public final Map<UUID, RemoteEntityStub> missileRenderStubs = new HashMap<>();
+
     private final Comparator<AEntityB_Existing> entityComparator = new Comparator<AEntityB_Existing>() {
         @Override
         public int compare(AEntityB_Existing o1, AEntityB_Existing o2) {
@@ -393,6 +418,7 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
                 }
             }
         }
+
     }
 
     @Override
@@ -439,32 +465,10 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
         }
         playerCraftedItem = false;
 
-        //Only update radar once a second, and only if we requested it via variables.
-        if (definition.general.radarRange > 0 && ticksExisted % 20 == 0) {
-            Collection<EntityVehicleF_Physics> allVehicles = world.getEntitiesOfType(EntityVehicleF_Physics.class);
-            aircraftOnRadar.clear();
-            groundersOnRadar.clear();
-            Point3D searchVector = new Point3D();
-            Point3D LOSVector = new Point3D();
-            for (EntityVehicleF_Physics vehicle : allVehicles) {
-                searchVector.set(0, 0, definition.general.radarRange).rotate(orientation);
-                LOSVector.set(vehicle.position).subtract(position).normalize();
-                double coneAngle = definition.general.radarWidth;
-                double angle = Math.abs(Math.toDegrees(Math.acos(searchVector.normalize().dotProduct(LOSVector, false))));
-                if (!vehicle.outOfHealth && vehicle != this && (angle < coneAngle && vehicle.position.isDistanceToCloserThan(position, definition.general.radarRange))) {
-                    if (vehicle.definition.motorized.isAircraft) {
-                        aircraftOnRadar.add(vehicle);
-                    } else {
-                        groundersOnRadar.add(vehicle);
-                    }
-                    if (!vehicle.radarsTracking.contains(this)) {
-                        vehicle.radarsTracking.add(this);
-                    }
-                }
-            }
-            aircraftOnRadar.sort(entityComparator);
-            groundersOnRadar.sort(entityComparator);
-        }
+        //Radar detection is now handled globally by EntityManager.performGlobalRadarDetection()
+        //This runs once per world and filters vehicles for each radar
+        //On client, radar lists are populated by PacketRadarSync from server
+
         world.endProfiling();
     }
 
@@ -536,6 +540,373 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
                     objectList.forEach(object -> object.destroy());
                 }
             }
+        }
+    }
+
+/**
+     * Called by PacketRadarSync to update radar contacts on the client.
+     * This allows radar to work for vehicles outside client render distance
+     * by receiving position/velocity data from the server.
+     */
+    public void setRadarContacts(List<RadarContactData> aircraftContacts, List<RadarContactData> grounderContacts) {
+        //Mark all existing contacts as not updated this sync
+        for (AEntityB_Existing entity : aircraftOnRadar) {
+            if (entity instanceof RemoteEntityStub) {
+                ((RemoteEntityStub) entity).lastUpdateTick = -1;
+            }
+        }
+        for (AEntityB_Existing entity : groundersOnRadar) {
+            if (entity instanceof RemoteEntityStub) {
+                ((RemoteEntityStub) entity).lastUpdateTick = -1;
+            }
+        }
+        
+        //Track which loaded entities are in the new contact list
+        Set<UUID> updatedLoadedAircraft = new HashSet<>();
+        Set<UUID> updatedLoadedGrounders = new HashSet<>();
+
+        //Update or create entities for each contact
+        //For per-radar packets, position is null - look up from global cache
+        //For global packets (shouldn't call this method), position has data
+        for (RadarContactData contact : aircraftContacts) {
+            //First check if we have a loaded entity for this UUID
+            EntityVehicleF_Physics loadedVehicle = world.getEntity(contact.uuid);
+            if (loadedVehicle != null) {
+                //Remove any stub for this UUID since we have the real entity
+                aircraftOnRadar.removeIf(entity -> entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).entityUUID.equals(contact.uuid));
+                //Use the real loaded entity if available
+                if (!aircraftOnRadar.contains(loadedVehicle)) {
+                    aircraftOnRadar.add(loadedVehicle);
+                }
+                updatedLoadedAircraft.add(contact.uuid);
+            } else {
+                //Look up position from global cache (per-radar packets only send UUIDs)
+                EntityManager.GlobalVehicleData globalData = world.globalVehicleCache.get(contact.uuid);
+                if (globalData != null) {
+                    //Check if we already have a stub for this UUID
+                    RemoteEntityStub existingStub = null;
+                    for (AEntityB_Existing entity : aircraftOnRadar) {
+                        if (entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).entityUUID.equals(contact.uuid)) {
+                            existingStub = (RemoteEntityStub) entity;
+                            break;
+                        }
+                    }
+                    if (existingStub != null) {
+                        //Update existing stub with data from global cache
+                        existingStub.position.set(globalData.position);
+                        existingStub.motion.set(globalData.motion);
+                        existingStub.lastUpdateTick = ticksExisted;
+                    } else {
+                        //Create new stub from global cache data
+                        RemoteEntityStub stub = new RemoteEntityStub(contact.uuid, globalData.position.copy(), RemoteEntityStub.StubType.RADAR_CONTACT, globalData.motion.length(), globalData.motion.copy());
+                        stub.lastUpdateTick = ticksExisted;
+                        aircraftOnRadar.add(stub);
+                    }
+                }
+            }
+        }
+        for (RadarContactData contact : grounderContacts) {
+            //First check if we have a loaded entity for this UUID
+            EntityVehicleF_Physics loadedVehicle = world.getEntity(contact.uuid);
+            if (loadedVehicle != null) {
+                //Remove any stub for this UUID since we have the real entity
+                groundersOnRadar.removeIf(entity -> entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).entityUUID.equals(contact.uuid));
+                //Use the real loaded entity if available
+                if (!groundersOnRadar.contains(loadedVehicle)) {
+                    groundersOnRadar.add(loadedVehicle);
+                }
+                updatedLoadedGrounders.add(contact.uuid);
+            } else {
+                //Look up position from global cache (per-radar packets only send UUIDs)
+                EntityManager.GlobalVehicleData globalData = world.globalVehicleCache.get(contact.uuid);
+                if (globalData != null) {
+                    //Check if we already have a stub for this UUID
+                    RemoteEntityStub existingStub = null;
+                    for (AEntityB_Existing entity : groundersOnRadar) {
+                        if (entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).entityUUID.equals(contact.uuid)) {
+                            existingStub = (RemoteEntityStub) entity;
+                            break;
+                        }
+                    }
+                    if (existingStub != null) {
+                        //Update existing stub with data from global cache
+                        existingStub.position.set(globalData.position);
+                        existingStub.motion.set(globalData.motion);
+                        existingStub.lastUpdateTick = ticksExisted;
+                    } else {
+                        //Create new stub from global cache data
+                        RemoteEntityStub stub = new RemoteEntityStub(contact.uuid, globalData.position.copy(), RemoteEntityStub.StubType.RADAR_CONTACT, globalData.motion.length(), globalData.motion.copy());
+                        stub.lastUpdateTick = ticksExisted;
+                        groundersOnRadar.add(stub);
+                    }
+                }
+            }
+        }
+        
+        //Remove stubs that weren't updated (no longer detected by radar)
+        aircraftOnRadar.removeIf(entity -> entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).lastUpdateTick < 0);
+        groundersOnRadar.removeIf(entity -> entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).lastUpdateTick < 0);
+        
+        //Remove loaded entities that are no longer in the contact list
+        aircraftOnRadar.removeIf(entity -> !(entity instanceof RemoteEntityStub) && entity instanceof EntityVehicleF_Physics && !updatedLoadedAircraft.contains(((EntityVehicleF_Physics) entity).uniqueUUID));
+        groundersOnRadar.removeIf(entity -> !(entity instanceof RemoteEntityStub) && entity instanceof EntityVehicleF_Physics && !updatedLoadedGrounders.contains(((EntityVehicleF_Physics) entity).uniqueUUID));
+
+        //Sort by distance (required for radar logic)
+        aircraftOnRadar.sort(entityComparator);
+        groundersOnRadar.sort(entityComparator);
+
+    }
+
+    /**
+     * Called by PacketRadarSync to update missile/gun lock-on contacts on the client.
+     * This allows missile_* and gun lock-on variables to work for entities outside client render distance.
+     */
+    public void setMissileContacts(List<MissileLockData> missileContacts, int lockedOnCount) {
+        gunsLockedOnCount = lockedOnCount;
+
+        //Mark all existing stubs as not updated this tick
+        for (AEntityB_Existing entity : missilesIncomingStubs) {
+            if (entity instanceof RemoteEntityStub) {
+                ((RemoteEntityStub) entity).lastUpdateTick = -1;
+            }
+        }
+        
+        //Mark all render stubs as not updated
+        for (RemoteEntityStub stub : missileRenderStubs.values()) {
+            stub.lastUpdateTick = -1;
+        }
+
+        //Update or create stub entities for each incoming missile
+        //This prevents duplicates where one missile takes up multiple slots
+        for (MissileLockData contact : missileContacts) {
+            //Check if we already have a stub for this UUID
+            RemoteEntityStub existingStub = null;
+            for (AEntityB_Existing entity : missilesIncomingStubs) {
+                if (entity instanceof RemoteEntityStub && ((RemoteEntityStub) entity).entityUUID.equals(contact.uuid)) {
+                    existingStub = (RemoteEntityStub) entity;
+                    break;
+                }
+            }
+            if (existingStub != null) {
+                //Update existing stub with new position, tracking data, and timestamp
+                existingStub.position.set(contact.position);
+                existingStub.trackingData = contact.targetDistance;
+                existingStub.lastUpdateTick = ticksExisted;
+            } else {
+                //Create new stub
+                RemoteEntityStub stub = new RemoteEntityStub(contact.uuid, contact.position, RemoteEntityStub.StubType.MISSILE_INCOMING, contact.targetDistance);
+                stub.lastUpdateTick = ticksExisted;
+                missilesIncomingStubs.add(stub);
+            }
+            
+            //Update or create render stub with full missile data
+            RemoteEntityStub renderStub = missileRenderStubs.get(contact.uuid);
+            if (renderStub != null) {
+                //Update existing render stub
+                renderStub.position.set(contact.position);
+                renderStub.motion.set(contact.motion);
+                renderStub.orientation.set(contact.orientation);
+                renderStub.trackingData = contact.targetDistance;
+                renderStub.missileData = contact;
+                renderStub.lastUpdateTick = ticksExisted;
+            } else {
+                //Create new render stub with full data
+                renderStub = new RemoteEntityStub(contact.uuid, contact.position, RemoteEntityStub.StubType.MISSILE, contact.targetDistance, contact.motion);
+                renderStub.orientation.set(contact.orientation);
+                renderStub.missileData = contact;
+                renderStub.lastUpdateTick = ticksExisted;
+                missileRenderStubs.put(contact.uuid, renderStub);
+            }
+        }
+
+        //Remove stubs that weren't updated this tick (missiles no longer targeting us)
+        missilesIncomingStubs.removeIf(stub -> stub.lastUpdateTick == -1);
+        missileRenderStubs.entrySet().removeIf(entry -> entry.getValue().lastUpdateTick == -1);
+
+        //Sort by distance (required for missile logic)
+        missilesIncomingStubs.sort((m1, m2) -> position.isFirstCloserThanSecond(m1.position, m2.position) ? -1 : 1);
+    }
+
+    /**
+     * Called by PacketRadarSync to inform this entity that it's being tracked by a radar.
+     * Used for radar_X_detected/distance/direction variables on client side.
+     */
+    public void addRadarTrackingThis(UUID radarUUID, Point3D radarPosition) {
+        //Check if we already have this radar in the list
+        for (RemoteEntityStub stub : radarsTrackingStubs) {
+            if (stub.entityUUID.equals(radarUUID)) {
+                //Update position for existing stub and update timestamp
+                stub.position.set(radarPosition);
+                stub.lastUpdateTick = ticksExisted;
+                return;
+            }
+        }
+        //Add new stub with current timestamp
+        RemoteEntityStub newStub = new RemoteEntityStub(radarUUID, radarPosition, RemoteEntityStub.StubType.RADAR_TRACKING, 0);
+        newStub.lastUpdateTick = ticksExisted;
+        radarsTrackingStubs.add(newStub);
+    }
+
+    /**
+     * Returns true if this entity is being tracked by any radar.
+     * Used for radar_detected variable.
+     * Only considers radar stubs that were updated within the last 20 ticks (1 second).
+     * Stubs not updated within this time are considered stale and are not counted.
+     */
+    public boolean isBeingTrackedByRadar() {
+        //Remove stale stubs that haven't been updated in 20 ticks (1 second)
+        //This handles cases where a radar stops tracking this entity
+        radarsTrackingStubs.removeIf(stub -> stub.lastUpdateTick < ticksExisted - 20);
+        return !radarsTrackingStubs.isEmpty();
+    }
+
+    /**
+     * Returns true if this entity is visible to radar (can be detected).
+     * Checks the radarTarget animations for visibility.
+     * Only checks visibility if radarTarget has animations defined.
+     */
+    public boolean isRadarVisible() {
+        // Only check visibility if radarTarget has animations defined
+        if (definition.general.radarTarget != null && definition.general.radarTarget.animations != null && !definition.general.radarTarget.animations.isEmpty()) {
+            for (JSONAnimationDefinition anim : definition.general.radarTarget.animations) {
+                if (anim.animationType == JSONAnimationDefinition.AnimationComponentType.VISIBILITY) {
+                    try {
+                        double variableValue = getOrCreateVariable(anim.variable).computeValue(0);
+                        //Check clamps
+                        if (variableValue < anim.clampMin || variableValue > anim.clampMax) {
+                            return false;
+                        }
+                    } catch (Exception e) {
+                        // If variable doesn't exist, assume visible
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Gets the position where this entity appears on radar / where missiles should target.
+     * Applies the radarTarget offset and animations.
+     * Returns a new Point3D that should be used for radar detection and missile targeting.
+     */
+    public Point3D getRadarTargetPosition() {
+        Point3D targetPos = position.copy();
+
+        //Apply base position offset if defined
+        if (definition.general.radarTarget != null && definition.general.radarTarget.pos != null) {
+            targetPos.add(definition.general.radarTarget.pos.copy().rotate(orientation));
+        }
+
+        //Apply animation translations if present - calculate directly to avoid cumulative issues
+        //Note: Animation translations are in local coordinates, so we rotate by entity orientation
+        if (definition.general.radarTarget != null && definition.general.radarTarget.animations != null && !definition.general.radarTarget.animations.isEmpty()) {
+            for (JSONAnimationDefinition anim : definition.general.radarTarget.animations) {
+                if (anim.animationType == JSONAnimationDefinition.AnimationComponentType.TRANSLATION) {
+                    //Check if animation should be active based on clamps
+                    double variableValue = 0;
+                    try {
+                        variableValue = getOrCreateVariable(anim.variable).computeValue(0);
+                    } catch (Exception e) {
+                        //Variable doesn't exist, skip
+                        continue;
+                    }
+
+                    //Check clamps if defined
+                    if (anim.clampMin != 0 || anim.clampMax != 0) {
+                        if (variableValue < anim.clampMin || variableValue > anim.clampMax) {
+                            continue;
+                        }
+                    }
+
+                    //Calculate translation based on axis
+                    double translationValue = variableValue;
+                    if (anim.axis.x != 0) {
+                        translationValue *= anim.axis.x;
+                    } else if (anim.axis.y != 0) {
+                        translationValue *= anim.axis.y;
+                    } else if (anim.axis.z != 0) {
+                        translationValue *= anim.axis.z;
+                    }
+
+                    //Apply translation in local coordinates then rotate to world
+                    Point3D localTranslation = new Point3D();
+                    if (anim.axis.x != 0) {
+                        localTranslation.x = translationValue;
+                    } else if (anim.axis.y != 0) {
+                        localTranslation.y = translationValue;
+                    } else if (anim.axis.z != 0) {
+                        localTranslation.z = translationValue;
+                    }
+
+                    targetPos.add(localTranslation.copy().rotate(orientation));
+                }
+            }
+        }
+
+        return targetPos;
+    }
+
+    /**
+     * Unified stub class for remote entities outside client render distance.
+     * Used for radar contacts, radar tracking, and missile lock-on data.
+     * Synced from server to client via PacketRadarSync.
+     */
+    public static class RemoteEntityStub extends AEntityB_Existing {
+        public final UUID entityUUID;
+        //Type of stub: RADAR_CONTACT (what we're detecting), RADAR_TRACKING (who's tracking us), MISSILE_INCOMING (what's coming at us)
+        public final StubType type;
+        //Tracking data: velocity for radar contacts, distance for missiles
+        public double trackingData;
+        //Motion vector for leading targets - used by isLongRange missiles
+        public Point3D motion;
+        //Timestamp of when this stub was last updated.
+        //Used to detect stale stubs that are no longer being tracked.
+        public long lastUpdateTick;
+        //Full missile data for rendering fake bullets (only used for MISSILE type in missileContactStubs)
+        public PacketRadarSync.MissileLockData missileData;
+
+        public RemoteEntityStub(UUID uuid, Point3D position, StubType type, double trackingData) {
+            super(null, position, new Point3D(), new Point3D());
+            this.entityUUID = uuid;
+            this.type = type;
+            this.trackingData = trackingData;
+            this.lastUpdateTick = 0;
+            this.motion = new Point3D();
+        }
+
+        public RemoteEntityStub(UUID uuid, Point3D position, StubType type, double trackingData, Point3D motion) {
+            super(null, position, new Point3D(), new Point3D());
+            this.entityUUID = uuid;
+            this.type = type;
+            this.trackingData = trackingData;
+            this.lastUpdateTick = 0;
+            this.motion = motion != null ? motion : new Point3D();
+        }
+
+        @Override
+        public void update() {
+            //No-op: stub doesn't update
+        }
+
+        @Override
+        public IWrapperNBT save(IWrapperNBT data) {
+            return data;
+        }
+
+        @Override
+        public void remove() {
+            //No-op: stub doesn't have resources to remove
+        }
+
+        /**
+         * Stub types for distinguishing what kind of remote entity this represents.
+         */
+        public static enum StubType {
+            RADAR_CONTACT,    // Entity this radar is detecting
+            RADAR_TRACKING,   // Radar that is tracking this entity
+            MISSILE_INCOMING, // Missile incoming toward this entity
+            MISSILE           // Missile with full rendering data (position, motion, orientation, bulletItem)
         }
     }
 
@@ -705,6 +1076,15 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
                 lastPositionParticleSpawned.remove(particleDef);
             }
         }
+    }
+
+    /**
+     * Updates missile tracking data for missile_* variables.
+     * Ghost bullets are now created via bullet self-sync, not here.
+     */
+    public void renderFakeBullets(float partialTicks) {
+        //No-op: Ghost bullets are now created via bullet self-sync in PacketRadarSync
+        //This method is kept for compatibility but does nothing
     }
 
     /**
@@ -1550,6 +1930,7 @@ public abstract class AEntityD_Definable<JSONDefinition extends AJSONMultiModelP
         if (!InterfaceManager.clientInterface.isGamePaused() && !(ticksExisted == lastTickParticlesSpawned && partialTicks == lastPartialTickParticlesSpawned)) {
             world.beginProfiling("Particles", false);
             spawnParticles(partialTicks);
+            renderFakeBullets(partialTicks);
             lastTickParticlesSpawned = ticksExisted;
             lastPartialTickParticlesSpawned = partialTicks;
         }

@@ -4,10 +4,15 @@ import java.util.UUID;
 
 import io.netty.buffer.ByteBuf;
 import minecrafttransportsimulator.baseclasses.Point3D;
+import minecrafttransportsimulator.baseclasses.RotationMatrix;
+import minecrafttransportsimulator.entities.instances.EntityBullet;
+import minecrafttransportsimulator.entities.instances.EntityVehicleF_Physics;
 import minecrafttransportsimulator.entities.instances.PartGun;
 import minecrafttransportsimulator.items.instances.ItemBullet;
 import minecrafttransportsimulator.mcinterface.AWrapperWorld;
+import minecrafttransportsimulator.mcinterface.InterfaceManager;
 import minecrafttransportsimulator.packets.components.APacketEntity;
+import minecrafttransportsimulator.systems.ConfigSystem;
 
 /**
  * Packet used to send signals to guns.  This can be either to change the state of the gun,
@@ -25,6 +30,21 @@ public class PacketPartGun extends APacketEntity<PartGun> {
     private final UUID cameraControllerID;
     private final Point3D cameraControlAngles;
 
+    // For LONG_RANGE_BULLET_SPAWN request
+    private final Point3D spawnPosition;
+    private final Point3D spawnVelocity;
+    private final RotationMatrix spawnOrientation;
+    private final int bulletNumber;
+    private final java.util.UUID spawnTargetUUID;
+    private final Point3D spawnTargetPosition;
+
+    // For LOCKON_TARGET request
+    private final java.util.UUID lockedOnTargetUUID;
+
+    // For LOCKON_COUNT request
+    private final java.util.UUID targetVehicleUUID;
+    private final int lockedOnCount;
+
     public PacketPartGun(PartGun gun, Request stateRequest) {
         super(gun);
         this.stateRequest = stateRequest;
@@ -32,6 +52,15 @@ public class PacketPartGun extends APacketEntity<PartGun> {
         this.bulletQty = 0;
         this.cameraControllerID = null;
         this.cameraControlAngles = null;
+        this.spawnPosition = null;
+        this.spawnVelocity = null;
+        this.spawnOrientation = null;
+        this.bulletNumber = 0;
+        this.spawnTargetUUID = null;
+        this.spawnTargetPosition = null;
+        this.lockedOnTargetUUID = null;
+        this.targetVehicleUUID = null;
+        this.lockedOnCount = 0;
     }
 
     public PacketPartGun(PartGun gun, ItemBullet bullet, int bulletQty) {
@@ -41,6 +70,15 @@ public class PacketPartGun extends APacketEntity<PartGun> {
         this.bulletQty = bulletQty;
         this.cameraControllerID = null;
         this.cameraControlAngles = null;
+        this.spawnPosition = null;
+        this.spawnVelocity = null;
+        this.spawnOrientation = null;
+        this.bulletNumber = 0;
+        this.spawnTargetUUID = null;
+        this.spawnTargetPosition = null;
+        this.lockedOnTargetUUID = null;
+        this.targetVehicleUUID = null;
+        this.lockedOnCount = 0;
     }
 
     public PacketPartGun(PartGun gun, UUID controllerID, Point3D angles) {
@@ -50,6 +88,69 @@ public class PacketPartGun extends APacketEntity<PartGun> {
         this.bulletQty = 0;
         this.cameraControllerID = controllerID;
         this.cameraControlAngles = angles != null ? angles.copy() : null;
+        this.spawnPosition = null;
+        this.spawnVelocity = null;
+        this.spawnOrientation = null;
+        this.bulletNumber = 0;
+        this.spawnTargetUUID = null;
+        this.spawnTargetPosition = null;
+        this.lockedOnTargetUUID = null;
+        this.targetVehicleUUID = null;
+        this.lockedOnCount = 0;
+    }
+
+    public PacketPartGun(PartGun gun, Point3D position, Point3D velocity, RotationMatrix orientation, int bulletNumber, java.util.UUID targetUUID, Point3D targetPosition) {
+        super(gun);
+        this.stateRequest = Request.LONG_RANGE_BULLET_SPAWN;
+        this.bulletItem = null;
+        this.bulletQty = 0;
+        this.cameraControllerID = null;
+        this.cameraControlAngles = null;
+        this.spawnPosition = position;
+        this.spawnVelocity = velocity;
+        this.spawnOrientation = orientation;
+        this.bulletNumber = bulletNumber;
+        this.spawnTargetUUID = targetUUID;
+        this.spawnTargetPosition = targetPosition;
+        this.lockedOnTargetUUID = null;
+        this.targetVehicleUUID = null;
+        this.lockedOnCount = 0;
+    }
+
+    public PacketPartGun(PartGun gun, java.util.UUID targetUUID) {
+        super(gun);
+        this.stateRequest = Request.LOCKON_TARGET;
+        this.bulletItem = null;
+        this.bulletQty = 0;
+        this.cameraControllerID = null;
+        this.cameraControlAngles = null;
+        this.spawnPosition = null;
+        this.spawnVelocity = null;
+        this.spawnOrientation = null;
+        this.bulletNumber = 0;
+        this.spawnTargetUUID = null;
+        this.spawnTargetPosition = null;
+        this.lockedOnTargetUUID = targetUUID;
+        this.targetVehicleUUID = null;
+        this.lockedOnCount = 0;
+    }
+
+    public PacketPartGun(PartGun gun, java.util.UUID targetVehicleUUID, int lockedOnCount) {
+        super(gun);
+        this.stateRequest = Request.LOCKON_COUNT;
+        this.bulletItem = null;
+        this.bulletQty = 0;
+        this.cameraControllerID = null;
+        this.cameraControlAngles = null;
+        this.spawnPosition = null;
+        this.spawnVelocity = null;
+        this.spawnOrientation = null;
+        this.bulletNumber = 0;
+        this.spawnTargetUUID = null;
+        this.spawnTargetPosition = null;
+        this.lockedOnTargetUUID = null;
+        this.targetVehicleUUID = targetVehicleUUID;
+        this.lockedOnCount = lockedOnCount;
     }
 
     public PacketPartGun(ByteBuf buf) {
@@ -58,9 +159,67 @@ public class PacketPartGun extends APacketEntity<PartGun> {
         if (stateRequest == Request.RELOAD_ONCLIENT) {
             this.bulletItem = readItemFromBuffer(buf);
             this.bulletQty = buf.readInt();
+            this.spawnPosition = null;
+            this.spawnVelocity = null;
+            this.spawnOrientation = null;
+            this.bulletNumber = 0;
+            this.spawnTargetUUID = null;
+            this.spawnTargetPosition = null;
+            this.lockedOnTargetUUID = null;
+            this.targetVehicleUUID = null;
+            this.lockedOnCount = 0;
+        } else if (stateRequest == Request.LONG_RANGE_BULLET_SPAWN) {
+            this.bulletItem = null;
+            this.bulletQty = 0;
+            this.spawnPosition = readPoint3dFromBuffer(buf);
+            this.spawnVelocity = readPoint3dFromBuffer(buf);
+            this.spawnOrientation = new RotationMatrix();
+            spawnOrientation.angles.x = buf.readDouble();
+            spawnOrientation.angles.y = buf.readDouble();
+            spawnOrientation.angles.z = buf.readDouble();
+            spawnOrientation.updateToAngles(); // Rebuild matrix from angles
+            this.bulletNumber = buf.readInt();
+            this.spawnTargetUUID = buf.readBoolean() ? readUUIDFromBuffer(buf) : null;
+            this.spawnTargetPosition = buf.readBoolean() ? readPoint3dFromBuffer(buf) : null;
+            this.lockedOnTargetUUID = null;
+            this.targetVehicleUUID = null;
+            this.lockedOnCount = 0;
+        } else if (stateRequest == Request.LOCKON_TARGET) {
+            this.bulletItem = null;
+            this.bulletQty = 0;
+            this.spawnPosition = null;
+            this.spawnVelocity = null;
+            this.spawnOrientation = null;
+            this.bulletNumber = 0;
+            this.spawnTargetUUID = null;
+            this.spawnTargetPosition = null;
+            this.lockedOnTargetUUID = buf.readBoolean() ? readUUIDFromBuffer(buf) : null;
+            this.targetVehicleUUID = null;
+            this.lockedOnCount = 0;
+        } else if (stateRequest == Request.LOCKON_COUNT) {
+            this.bulletItem = null;
+            this.bulletQty = 0;
+            this.spawnPosition = null;
+            this.spawnVelocity = null;
+            this.spawnOrientation = null;
+            this.bulletNumber = 0;
+            this.spawnTargetUUID = null;
+            this.spawnTargetPosition = null;
+            this.lockedOnTargetUUID = null;
+            this.targetVehicleUUID = readUUIDFromBuffer(buf);
+            this.lockedOnCount = buf.readInt();
         } else {
             this.bulletItem = null;
             this.bulletQty = 0;
+            this.spawnPosition = null;
+            this.spawnVelocity = null;
+            this.spawnOrientation = null;
+            this.bulletNumber = 0;
+            this.spawnTargetUUID = null;
+            this.spawnTargetPosition = null;
+            this.lockedOnTargetUUID = null;
+            this.targetVehicleUUID = null;
+            this.lockedOnCount = 0;
         }
         if (stateRequest == Request.CAMERA_CONTROL) {
             boolean active = buf.readBoolean();
@@ -86,6 +245,29 @@ public class PacketPartGun extends APacketEntity<PartGun> {
                 buf.writeDouble(cameraControlAngles.x);
                 buf.writeDouble(cameraControlAngles.y);
             }
+        } else if (stateRequest == Request.LONG_RANGE_BULLET_SPAWN) {
+            writePoint3dToBuffer(spawnPosition, buf);
+            writePoint3dToBuffer(spawnVelocity, buf);
+            buf.writeDouble(spawnOrientation.angles.x);
+            buf.writeDouble(spawnOrientation.angles.y);
+            buf.writeDouble(spawnOrientation.angles.z);
+            buf.writeInt(bulletNumber);
+            buf.writeBoolean(spawnTargetUUID != null);
+            if (spawnTargetUUID != null) {
+                writeUUIDToBuffer(spawnTargetUUID, buf);
+            }
+            buf.writeBoolean(spawnTargetPosition != null);
+            if (spawnTargetPosition != null) {
+                writePoint3dToBuffer(spawnTargetPosition, buf);
+            }
+        } else if (stateRequest == Request.LOCKON_TARGET) {
+            buf.writeBoolean(lockedOnTargetUUID != null);
+            if (lockedOnTargetUUID != null) {
+                writeUUIDToBuffer(lockedOnTargetUUID, buf);
+            }
+        } else if (stateRequest == Request.LOCKON_COUNT) {
+            writeUUIDToBuffer(targetVehicleUUID, buf);
+            buf.writeInt(lockedOnCount);
         }
     }
 
@@ -136,6 +318,42 @@ public class PacketPartGun extends APacketEntity<PartGun> {
             case CAMERA_CONTROL: {
                 return gun.setCameraControlAngles(cameraControllerID, cameraControlAngles);
             }
+            case LONG_RANGE_BULLET_SPAWN: {
+                // Spawn the bullet on client for rendering
+                // The bullet item comes from the gun's loaded ammo
+                ItemBullet bulletItem = gun.lastLoadedBullet;
+                if (bulletItem != null) {
+                    gun.lastLoadedBullet = bulletItem;
+                    // Pass target data so client can guide the bullet
+                    EntityBullet newBullet = new EntityBullet(spawnPosition, spawnVelocity, spawnOrientation, gun, bulletNumber, spawnTargetUUID, spawnTargetPosition);
+                    world.addEntity(newBullet);
+                }
+                break;
+            }
+            case LOCKON_TARGET: {
+                // Client sends lockon target UUID to server for isLongRange guns
+                if (gun != null) {
+                    gun.targetUUID = lockedOnTargetUUID;
+                    gun.updateTargetRegistration();
+                    if (ConfigSystem.settings.general.devMode.value) {
+                        String targetInfo = lockedOnTargetUUID != null ? lockedOnTargetUUID.toString().substring(0, 8) : "NONE";
+                    }
+                }
+                break;
+            }
+            case LOCKON_COUNT: {
+                // Client sends lockon count for isLongRange guns to target vehicle
+                // This is needed because the target may not be loaded on server
+                if (targetVehicleUUID != null) {
+                    EntityVehicleF_Physics targetVehicle = world.getEntity(targetVehicleUUID);
+                    if (targetVehicle != null) {
+                        targetVehicle.reportedGunsLockedOn = lockedOnCount;
+                        if (ConfigSystem.settings.general.devMode.value) {
+                        }
+                    }
+                }
+                break;
+            }
         }
         return stateRequest.sendToClients;
     }
@@ -151,7 +369,10 @@ public class PacketPartGun extends APacketEntity<PartGun> {
         BULLETS_OUT(false),
         BULLETS_PRESENT(false),
         HANDHELD_MOVEMENTS(true),
-        CAMERA_CONTROL(true);
+        CAMERA_CONTROL(true),
+        LONG_RANGE_BULLET_SPAWN(false),
+        LOCKON_TARGET(true),
+        LOCKON_COUNT(true);
 
         private final boolean sendToClients;
 

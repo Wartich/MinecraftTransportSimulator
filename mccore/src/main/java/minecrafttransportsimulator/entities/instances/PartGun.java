@@ -11,9 +11,12 @@ import minecrafttransportsimulator.baseclasses.BlockHitResult;
 import minecrafttransportsimulator.baseclasses.BoundingBox;
 import minecrafttransportsimulator.baseclasses.ColorRGB;
 import minecrafttransportsimulator.baseclasses.ComputedVariable;
+import minecrafttransportsimulator.baseclasses.EntityManager;
 import minecrafttransportsimulator.baseclasses.Point3D;
 import minecrafttransportsimulator.baseclasses.RotationMatrix;
 import minecrafttransportsimulator.baseclasses.TransformationMatrix;
+import minecrafttransportsimulator.entities.components.AEntityB_Existing;
+import minecrafttransportsimulator.entities.components.AEntityD_Definable;
 import minecrafttransportsimulator.entities.components.AEntityF_Multipart;
 import minecrafttransportsimulator.items.components.AItemBase;
 import minecrafttransportsimulator.items.instances.ItemBullet;
@@ -136,6 +139,7 @@ public class PartGun extends APart {
     private Point3D controllerRelativeLookVector = new Point3D();
     public IWrapperEntity entityTarget;
     public PartEngine engineTarget;
+    public UUID targetUUID;  //UUID of target vehicle, used for tracking beyond render distance
     public Point3D targetPosition;
     public EntityBullet currentBullet;
     public final Set<EntityBullet> activeManualBullets = new HashSet<>();
@@ -163,7 +167,7 @@ public class PartGun extends APart {
 
     //Track previous targets to detect changes for registration
     private PartEngine prevEngineTarget = null;
-    private IWrapperEntity prevEntityTarget = null;
+    private UUID prevTargetUUID = null;
 
     //Global data.
     private static final int PITCH_RECOIL_CLAMPING = 80;
@@ -352,6 +356,7 @@ public class PartGun extends APart {
                         currentController = null;
                         entityTarget = null;
                         engineTarget = null;
+                        targetUUID = null;
                         updateTargetRegistration();
                     }
                 }
@@ -394,6 +399,7 @@ public class PartGun extends APart {
                     currentController = null;
                     entityTarget = null;
                     engineTarget = null;
+                    targetUUID = null;
                     updateTargetRegistration();
                 }
             }
@@ -489,7 +495,8 @@ public class PartGun extends APart {
                                     //Need to increment the bullet count, even if we're not actually firing the bullet, so we sync state.
                                     //Note that this takes into account pellets too since they are each their own entity.
                                     ++bulletsFired;
-                                    if (!lastLoadedBullet.definition.bullet.isBlank && (world.isClient() || serverIsPrimaryController)) {
+                                    //Don't spawn long-range bullets on client - they are server-side only
+                                    if (!lastLoadedBullet.definition.bullet.isBlank && (world.isClient() ? !lastLoadedBullet.definition.bullet.isLongRange : serverIsPrimaryController)) {
                                         //Get the bullet's state.
                                         setBulletSpawn(bulletPosition, bulletVelocity, bulletOrientation, muzzle, true);
 
@@ -501,6 +508,11 @@ public class PartGun extends APart {
                                                 newBullet = new EntityBullet(bulletPosition, bulletVelocity, bulletOrientation, this, bulletsFired, entityTarget);
                                             } else if (engineTarget != null) {
                                                 newBullet = new EntityBullet(bulletPosition, bulletVelocity, bulletOrientation, this, bulletsFired, engineTarget);
+                                            } else if (targetUUID != null && definition.gun.isLongRange) {
+                                                // Only use targetUUID for longRange guns (server can track targets beyond render distance)
+                                                // Get target position on server (where target is always loaded) to include in bullet
+                                                Point3D targetPos = getTargetPositionByUUID(targetUUID);
+                                                newBullet = new EntityBullet(bulletPosition, bulletVelocity, bulletOrientation, this, bulletsFired, targetUUID, targetPos);
                                             } else if (definition.gun.lockOnType == LockOnType.MANUAL) {
                                                 newBullet = new EntityBullet(bulletPosition, bulletVelocity, bulletOrientation, this, bulletsFired, targetPosition);
                                                 activeManualBullets.add(newBullet);
@@ -512,6 +524,20 @@ public class PartGun extends APart {
                                             newBullet = new EntityBullet(bulletPosition, bulletVelocity, bulletOrientation, this, bulletsFired);
                                         }
                                         world.addEntity(newBullet);
+
+                                        //Sync isLongRange bullets to clients for rendering
+                                        if (!world.isClient() && lastLoadedBullet.definition.bullet.isLongRange) {
+                                            // Get target position on server to include in sync packet
+                                            Point3D targetPos = targetUUID != null ? getTargetPositionByUUID(targetUUID) : null;
+                                            // Convert angles before sending to ensure they're up-to-date
+                                            // (multiply() operations don't automatically update angles)
+                                            bulletOrientation.convertToAngles();
+                                            InterfaceManager.packetInterface.sendToAllClients(new PacketPartGun(
+                                                this,
+                                                bulletPosition.copy(), bulletVelocity.copy(),
+                                                new RotationMatrix().set(bulletOrientation),
+                                                bulletsFired, targetUUID, targetPos));
+                                        }
                                     }
                                 }
 
@@ -618,6 +644,7 @@ public class PartGun extends APart {
             isFiringActual = false;
             entityTarget = null;
             engineTarget = null;
+            targetUUID = null;
             updateTargetRegistration();
             if (resetPosition) {
                 handleMovement(defaultYaw - internalOrientation.angles.y, defaultPitch - internalOrientation.angles.x);
@@ -893,9 +920,19 @@ public class PartGun extends APart {
         } else {
             //Player-controlled gun.
             //Check for a target for this gun if we have a lock-on missile.
-            //Only do this once every 1/2 second.
+            //Only do this once every second to reduce CPU usage.
             //First, check if the loaded bullet is guided
-            if (canLockTargetsVar.isActive || (lastLoadedBullet != null && lastLoadedBullet.definition.bullet.turnRate > 0)) {
+            //Run lockon only on client for all guns (server gets target from client via packet or bullet spawning)
+            boolean canLockOn = canLockTargetsVar.isActive || (lastLoadedBullet != null && lastLoadedBullet.definition.bullet.turnRate > 0);
+            if (canLockOn && world.isClient() && ticksExisted % 20 == 0) {
+                //Debug logging for lockon checks
+                if (ConfigSystem.settings.general.devMode.value) {
+                    String side = world.isClient() ? "CLIENT" : "SERVER";
+                    String targetInfo = "NONE";
+                    if (targetUUID != null) targetInfo = "UUID:" + targetUUID.toString().substring(0, 8);
+                    if (engineTarget != null) targetInfo = "ENGINE:" + engineTarget.vehicleOn.definition.packID + ":" + engineTarget.vehicleOn.definition.systemName;
+                    if (entityTarget != null) targetInfo = "ENTITY:" + entityTarget.getName();
+                }
                 //We are the type of bullet to get a target, figure out if we need one, or we don't do auto-targeting.
                 //If we do auto-target, we need to create a vector to look though.
                 Point3D startPoint = null;
@@ -933,46 +970,33 @@ public class PartGun extends APart {
                 }
 
                 //If we are the type of gun that needs to lock-on, try to do so now.
+                //Save the previous targetUUID before clearing so we can detect changes for packet sync.
+                UUID oldTargetUUID = targetUUID;
+
                 //First set targets to null to clear any existing targets.
                 engineTarget = null;
                 entityTarget = null;
-                updateTargetRegistration();
+                targetUUID = null;
 
                 //If we have a start point, it means we're a cone-based target system and need to find a target.
                 if (startPoint != null) {
                     //First check for hard targets, since those are more dangerous.
                     if (definition.gun.targetType == TargetType.ALL || definition.gun.targetType == TargetType.HARD || definition.gun.targetType == TargetType.AIRCRAFT || definition.gun.targetType == TargetType.GROUND) {
-                        normalizedConeVector.set(searchVector).normalize();
-                        EntityVehicleF_Physics vehicleTarget = null;
-                        double smallestDistance = searchVector.length();
-                        for (EntityVehicleF_Physics vehicle : world.getEntitiesOfType(EntityVehicleF_Physics.class)) {
-                            //Make sure we don't lock-on to our own vehicle.  Also, ensure if we want aircraft, or ground, we only get those.
-                            if (vehicle != vehicleOn && (definition.gun.targetType != TargetType.AIRCRAFT || vehicle.definition.motorized.isAircraft) && (definition.gun.targetType != TargetType.GROUND || !vehicle.definition.motorized.isAircraft)) {
-                                //Check range and cone before the raycast.  The raycast loads every chunk it passes through,
-                                //so casting it to out-of-range vehicles force-loads chunks across the world every tick.
-                                double entityDistance = vehicle.position.distanceTo(startPoint);
-                                if (entityDistance < smallestDistance) {
-                                    normalizedEntityVector.set(vehicle.position).subtract(startPoint).normalize();
-                                    double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
-                                    if (targetAngle < coneAngle) {
-                                        targetVector.set(vehicle.position).subtract(startPoint);
-                                        if (world.getBlockHit(startPoint, targetVector) == null) {
-                                            smallestDistance = entityDistance;
-                                            vehicleTarget = vehicle;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        // Use new method that also checks radar stubs on client
+                        EntityVehicleF_Physics vehicleTarget = findAndSetTargetUUID(startPoint, searchVector, coneAngle);
 
-                        //If we found a vehicle, get the engine to target.
-                        if (vehicleTarget != null && !vehicleTarget.outOfHealth) {
+                        //If we found a loaded vehicle, get the engine to target.
+                        //Only non-long-range guns and bullets should target engines.
+                        //For non-longRange, clear targetUUID since we have engineTarget (better tracking).
+                        if (vehicleTarget != null && !vehicleTarget.outOfHealth && !definition.gun.isLongRange) {
                             for (APart part : vehicleTarget.parts) {
                                 if (part instanceof PartEngine) {
                                     engineTarget = (PartEngine) part;
                                     break;
                                 }
                             }
+                            // Clear targetUUID since we have a loaded target with engine tracking
+                            targetUUID = null;
                         }
                     }
 
@@ -983,13 +1007,16 @@ public class PartGun extends APart {
                         BoundingBox searchBox = new BoundingBox(position, smallestDistance, smallestDistance, smallestDistance);
                         for (IWrapperEntity entity : world.getEntitiesWithin(searchBox)) {
                             if (entity.isValid() && entity != controller) {
-                                //Check range and cone before the raycast, as with vehicles above.
+                                targetVector.set(entity.getPosition()).subtract(startPoint);
                                 double entityDistance = entity.getPosition().distanceTo(startPoint);
+                                
+                                // Check distance and angle first (cheap checks)
                                 if (entityDistance < smallestDistance) {
+                                    //Potential match by distance, check if the entity is inside the cone.
                                     normalizedEntityVector.set(entity.getPosition()).subtract(startPoint).normalize();
                                     double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
                                     if (targetAngle < coneAngle) {
-                                        targetVector.set(entity.getPosition()).subtract(startPoint);
+                                        // Passed cheap checks, now do expensive LOS check
                                         if (world.getBlockHit(startPoint, targetVector) == null) {
                                             smallestDistance = entityDistance;
                                             entityTarget = entity;
@@ -1001,10 +1028,43 @@ public class PartGun extends APart {
                     }
                     updateTargetRegistration();
                 }
+
+                //Update target registration after all target finding is complete.
+                updateTargetRegistration();
+
+                //For isLongRange guns, sync targetUUID to server whenever it changes.
+                if (definition.gun.isLongRange && world.isClient() && !java.util.Objects.equals(targetUUID, oldTargetUUID)) {
+                    InterfaceManager.packetInterface.sendToServer(new PacketPartGun(this, targetUUID));
+                }
+
+                //For isLongRange guns, sync lockon count every 20 ticks for missile_lockedonto.
+                if (definition.gun.isLongRange && world.isClient() && vehicleOn != null) {
+                    java.util.Map<java.util.UUID, Integer> lockonCounts = new java.util.HashMap<>();
+                    for (APart part : vehicleOn.allParts) {
+                        if (part instanceof PartGun) {
+                            PartGun gun = (PartGun) part;
+                            if (gun.definition.gun.isLongRange && gun.targetUUID != null) {
+                                lockonCounts.merge(gun.targetUUID, 1, Integer::sum);
+                            }
+                        }
+                    }
+
+                    for (java.util.Map.Entry<java.util.UUID, Integer> entry : lockonCounts.entrySet()) {
+                        InterfaceManager.packetInterface.sendToServer(new PacketPartGun(this, entry.getKey(), entry.getValue()));
+                    }
+
+                    if (oldTargetUUID != null && !java.util.Objects.equals(oldTargetUUID, targetUUID) && !lockonCounts.containsKey(oldTargetUUID)) {
+                        InterfaceManager.packetInterface.sendToServer(new PacketPartGun(this, oldTargetUUID, 0));
+                    }
+                }
             }
 
             //If we have any manual bullets, do tracking for them.
             if (!activeManualBullets.isEmpty()) {
+                //Ensure targetPosition is initialized before using it.
+                if (targetPosition == null) {
+                    targetPosition = new Point3D();
+                }
                 Point3D laserStart = controller.getEyePosition().copy();
                 BlockHitResult laserHit = world.getBlockHit(laserStart, controller.getLineOfSight(2048));
                 if (laserHit != null) {
@@ -1496,6 +1556,11 @@ public class PartGun extends APart {
             direction = Math.toDegrees(Math.atan2(-engineTarget.vehicleOn.position.z + referencePos.z, -engineTarget.vehicleOn.position.x + referencePos.x)) + 90 + orientation.angles.y;
         } else if (entityTarget != null) {
             direction = Math.toDegrees(Math.atan2(-entityTarget.getPosition().z + referencePos.z, -entityTarget.getPosition().x + referencePos.x)) + 90 + orientation.angles.y;
+        } else if (targetUUID != null) {
+            Point3D targetPos = getTargetPositionByUUID(targetUUID);
+            if (targetPos != null) {
+                direction = Math.toDegrees(Math.atan2(-targetPos.z + referencePos.z, -targetPos.x + referencePos.x)) + 90 + orientation.angles.y;
+            }
         }
         while (direction < -180)
             direction += 360;
@@ -1511,12 +1576,31 @@ public class PartGun extends APart {
             angle = -Math.toDegrees(Math.atan2(-engineTarget.position.y + referencePos.y,Math.hypot(-engineTarget.position.z + referencePos.z,-engineTarget.position.x + referencePos.x))) + orientation.angles.x;
         } else if (entityTarget != null) {
             angle = -Math.toDegrees(Math.atan2(-entityTarget.getPosition().y + referencePos.y,Math.hypot(-entityTarget.getPosition().z + referencePos.z,-entityTarget.getPosition().x + referencePos.x))) + orientation.angles.x;
+        } else if (targetUUID != null) {
+            Point3D targetPos = getTargetPositionByUUID(targetUUID);
+            if (targetPos != null) {
+                angle = -Math.toDegrees(Math.atan2(-targetPos.y + referencePos.y,Math.hypot(-targetPos.z + referencePos.z,-targetPos.x + referencePos.x))) + orientation.angles.x;
+            }
         }
         while (angle < -180)
             angle += 360;
         while (angle > 180)
             angle -= 360;
         return angle;
+    }
+
+    public double getLockedOnDistance() {
+        if (engineTarget != null) {
+            return engineTarget.position.distanceTo(position);
+        } else if (entityTarget != null) {
+            return entityTarget.getPosition().distanceTo(position);
+        } else if (targetUUID != null) {
+            Point3D targetPos = getTargetPositionByUUID(targetUUID);
+            if (targetPos != null) {
+                return targetPos.distanceTo(position);
+            }
+        }
+        return 0;
     }
 
     public Point3D getLockedOnLeadPoint(){
@@ -1526,22 +1610,45 @@ public class PartGun extends APart {
             ticksToTarget = engineTarget.vehicleOn.position.distanceTo(position) / (muzzleVelocityVar.currentValue / 20D);
             leadPoint.set(engineTarget.vehicleOn.position).addScaled(engineTarget.vehicleOn.motion, (engineTarget.vehicleOn.speedFactor) * ticksToTarget);
         } else if (entityTarget != null) {
-            ticksToTarget = entityTarget.getPosition().distanceTo(position) / (knockbackVar.currentValue / 20D);
+            ticksToTarget = entityTarget.getPosition().distanceTo(position) / (muzzleVelocityVar.currentValue / 20D);
             leadPoint.set(entityTarget.getPosition()).addScaled(entityTarget.getVelocity(), ticksToTarget);
+        } else if (targetUUID != null) {
+            Point3D targetPos = getTargetPositionByUUID(targetUUID);
+            if (targetPos != null) {
+                ticksToTarget = targetPos.distanceTo(position) / (muzzleVelocityVar.currentValue / 20D);
+                leadPoint.set(targetPos);
+                // Get velocity for UUID targets from radar stubs for lead prediction
+                Point3D targetMotion = getTargetMotionByUUID(targetUUID);
+                if (targetMotion != null) {
+                    // Get speedFactor from the target vehicle
+                    double targetSpeedFactor = 0.35D; // Default
+                    EntityVehicleF_Physics targetVehicle = world.getEntity(targetUUID);
+                    if (targetVehicle != null) {
+                        targetSpeedFactor = targetVehicle.speedFactor;
+                    }
+                    // Use same formula as engineTarget: motion * speedFactor * ticksToTarget
+                    leadPoint.addScaled(targetMotion, targetSpeedFactor * ticksToTarget);
+                }
+            } else {
+                return null;
+            }
+        } else {
+            return null;
         }
         return leadPoint;
     }
 
     public double getLeadPointDirection(){
-        double direction = 0;
-        if (engineTarget != null || entityTarget != null) {
-            direction = Math.toDegrees(Math.atan2(-getLockedOnLeadPoint().z + position.z, -getLockedOnLeadPoint().x + position.x)) + 90 + orientation.angles.y;
+        Point3D leadPoint = getLockedOnLeadPoint();
+        if (leadPoint != null) {
+            double direction = Math.toDegrees(Math.atan2(-leadPoint.z + position.z, -leadPoint.x + position.x)) + 90 + orientation.angles.y;
+            while (direction < -180)
+                direction += 360;
+            while (direction > 180)
+                direction -= 360;
+            return direction;
         }
-        while (direction < -180)
-            direction += 360;
-        while (direction > 180)
-            direction -= 360;
-        return direction;
+        return 0;
     }
 
     /**
@@ -1561,31 +1668,303 @@ public class PartGun extends APart {
     public double getLeadAngleY() {
         double angle = 0;
         Point3D referencePos = vehicleOn != null ? vehicleOn.position : position;
+        Point3D leadPoint = getLockedOnLeadPoint();
+        if (leadPoint == null) return 0;
+
         if(engineTarget != null) {
-            angle = (-Math.toDegrees(Math.atan2(-getLockedOnLeadPoint().y + position.y, Math.hypot(-getLockedOnLeadPoint().z + position.z, -getLockedOnLeadPoint().x + position.x))) + orientation.angles.x) - (-Math.toDegrees(Math.atan2(-engineTarget.position.y + referencePos.y, Math.hypot(-engineTarget.position.z + referencePos.z, -engineTarget.position.x + referencePos.x))) + orientation.angles.x);
+            angle = (-Math.toDegrees(Math.atan2(-leadPoint.y + position.y, Math.hypot(-leadPoint.z + position.z, -leadPoint.x + position.x))) + orientation.angles.x) - (-Math.toDegrees(Math.atan2(-engineTarget.position.y + referencePos.y, Math.hypot(-engineTarget.position.z + referencePos.z, -engineTarget.position.x + referencePos.x))) + orientation.angles.x);
         } else if (entityTarget != null) {
-            angle = (-Math.toDegrees(Math.atan2(-getLockedOnLeadPoint().y + position.y, Math.hypot(-getLockedOnLeadPoint().z + position.z, -getLockedOnLeadPoint().x + position.x))) + orientation.angles.x) - (-Math.toDegrees(Math.atan2(-entityTarget.getPosition().y + referencePos.y, Math.hypot(-entityTarget.getPosition().z + referencePos.z, -entityTarget.getPosition().x + referencePos.x))) + orientation.angles.x);
+            angle = (-Math.toDegrees(Math.atan2(-leadPoint.y + position.y, Math.hypot(-leadPoint.z + position.z, -leadPoint.x + position.x))) + orientation.angles.x) - (-Math.toDegrees(Math.atan2(-entityTarget.getPosition().y + referencePos.y, Math.hypot(-entityTarget.getPosition().z + referencePos.z, -entityTarget.getPosition().x + referencePos.x))) + orientation.angles.x);
+        } else if (targetUUID != null) {
+            Point3D targetPos = getTargetPositionByUUID(targetUUID);
+            if (targetPos != null) {
+                angle = (-Math.toDegrees(Math.atan2(-leadPoint.y + position.y, Math.hypot(-leadPoint.z + position.z, -leadPoint.x + position.x))) + orientation.angles.x) - (-Math.toDegrees(Math.atan2(-targetPos.y + referencePos.y, Math.hypot(-targetPos.z + referencePos.z, -targetPos.x + referencePos.x))) + orientation.angles.x);
+            }
         }
         return angle;
     }
 
     /**
-     * Updates target registration. Call this whenever entityTarget or engineTarget changes.
+     * Updates target registration. Call this whenever entityTarget, engineTarget, or targetUUID changes.
      */
-    private void updateTargetRegistration() {
-        // Check if engine target changed
-        if (engineTarget != prevEngineTarget) {
+    public void updateTargetRegistration() {
+        // Check if engine target changed or targetUUID changed (including to/from null)
+        if (engineTarget != prevEngineTarget || !java.util.Objects.equals(targetUUID, prevTargetUUID)) {
             prevEngineTarget = engineTarget;
-            // Registers this gun with the target vehicle's gunsLockedOn list. I hope.
+            prevTargetUUID = targetUUID;
+            
+            //Register via engineTarget if available.
             if (engineTarget != null && engineTarget.vehicleOn != null && engineTarget.vehicleOn != vehicleOn) {
                 AEntityVehicleE_Powered targetVehicle = engineTarget.vehicleOn;
                 if (!targetVehicle.gunsLockedOn.contains(this)) {
                     targetVehicle.gunsLockedOn.add(this);
                 }
             }
+            //Register via targetUUID if available (for targets beyond render distance).
+            if (targetUUID != null && vehicleOn != null && !targetUUID.equals(vehicleOn.uniqueUUID)) {
+                EntityVehicleF_Physics targetVehicle = world.getEntity(targetUUID);
+                if (targetVehicle != null && !targetVehicle.gunsLockedOn.contains(this)) {
+                    targetVehicle.gunsLockedOn.add(this);
+                }
+            }
         }
         // Note: entityTarget targets are players/mobs, not vehicles, so we don't register for those
-        prevEntityTarget = entityTarget;
+    }
+
+    /**
+     * Gets the position to use for targeting a vehicle.
+     * For isLongRange guns: uses radar target position (with offset/animations applied).
+     * For non-isLongRange guns: uses actual vehicle position.
+     * Returns null if target not found.
+     */
+    private Point3D getVehicleTargetPosition(EntityVehicleF_Physics vehicle) {
+        if (vehicle == null) {
+            return null;
+        }
+
+        // For isLongRange guns, always use radar target position (includes offset and animations)
+        // This ensures missiles target the offset position, making them miss if offset is large enough
+        if (definition.gun.isLongRange) {
+            return vehicle.getRadarTargetPosition();
+        }
+
+        // For non-isLongRange guns, use actual vehicle position
+        return vehicle.position.copy();
+    }
+
+    /**
+     * Gets the target position by UUID. For isLongRange guns, uses radar target position.
+     * For non-isLongRange guns, uses actual vehicle position.
+     * Returns null if target not found.
+     */
+    public Point3D getTargetPositionByUUID(UUID targetUUID) {
+        if (targetUUID == null) {
+            return null;
+        }
+
+        // Try to find the actual entity
+        EntityVehicleF_Physics vehicle = world.getEntity(targetUUID);
+        if (vehicle != null) {
+            // Use radar target position for isLongRange guns, actual position for others
+            return getVehicleTargetPosition(vehicle);
+        }
+
+        // Entity not loaded - check radar stubs (client-side only)
+        // Stubs already have radar target position applied
+        if (world.isClient() && vehicleOn != null) {
+            // Check aircraft stubs
+            for (AEntityB_Existing contact : vehicleOn.aircraftOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.position.copy();
+                    }
+                }
+            }
+            // Check grounder stubs
+            for (AEntityB_Existing contact : vehicleOn.groundersOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.position.copy();
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Gets the target velocity by UUID. On server, looks up the actual entity.
+     * On client, first tries actual entity, then falls back to radar stubs.
+     * Returns null if target not found.
+     */
+    public Double getTargetVelocityByUUID(UUID targetUUID) {
+        if (targetUUID == null) {
+            return null;
+        }
+
+        // Try to find the actual entity first
+        EntityVehicleF_Physics vehicle = world.getEntity(targetUUID);
+        if (vehicle != null) {
+            return vehicle.motion.length();
+        }
+
+        // On client, check radar stubs if entity not loaded
+        if (world.isClient() && vehicleOn != null) {
+            // Check aircraft stubs
+            for (AEntityB_Existing contact : vehicleOn.aircraftOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.trackingData;
+                    }
+                }
+            }
+            // Check grounder stubs
+            for (AEntityB_Existing contact : vehicleOn.groundersOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.trackingData;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Gets the target motion vector by UUID for leading calculations.
+     * On server, looks up the actual entity's motion.
+     * On client, first tries actual entity, then falls back to radar stubs which have motion vectors.
+     * Returns null if target not found.
+     */
+    public Point3D getTargetMotionByUUID(UUID targetUUID) {
+        if (targetUUID == null) {
+            return null;
+        }
+
+        // Try to find the actual entity first
+        EntityVehicleF_Physics vehicle = world.getEntity(targetUUID);
+        if (vehicle != null) {
+            return vehicle.motion.copy();
+        }
+
+        // On client, check radar stubs if entity not loaded
+        // Stubs have motion vectors synced from server for leading calculations
+        if (world.isClient() && vehicleOn != null) {
+            // Check aircraft stubs
+            for (AEntityB_Existing contact : vehicleOn.aircraftOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.motion.copy();
+                    }
+                }
+            }
+            // Check grounder stubs
+            for (AEntityB_Existing contact : vehicleOn.groundersOnRadar) {
+                if (contact instanceof AEntityD_Definable.RemoteEntityStub) {
+                    AEntityD_Definable.RemoteEntityStub stub = (AEntityD_Definable.RemoteEntityStub) contact;
+                    if (stub.entityUUID.equals(targetUUID)) {
+                        return stub.motion.copy();
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Finds a vehicle target and sets targetUUID. Used for DEFAULT and BORESIGHT lock-on types.
+     * For isLongRange guns: uses global cache (no LOS check, like radars).
+     * For non-isLongRange guns: uses loaded entities with LOS check.
+     * Returns the vehicle if found in loaded entities, null otherwise (but targetUUID may still be set from cache).
+     */
+    private EntityVehicleF_Physics findAndSetTargetUUID(Point3D startPoint, Point3D searchVector, double coneAngle) {
+        normalizedConeVector.set(searchVector).normalize();
+        double searchDistance = searchVector.length();
+
+        // isLongRange guns use global cache only (no LOS check, like radars)
+        if (world.isClient() && definition.gun.isLongRange) {
+            UUID stubUUID = findTargetInGlobalCache(startPoint, normalizedConeVector, coneAngle, searchDistance);
+            if (stubUUID != null) {
+                targetUUID = stubUUID;
+            }
+            return null;
+        }
+
+        // Non-isLongRange guns check loaded entities with LOS
+        EntityVehicleF_Physics vehicleTarget = null;
+        double smallestDistance = searchDistance;
+
+        for (EntityVehicleF_Physics vehicle : world.getEntitiesOfType(EntityVehicleF_Physics.class)) {
+            // Make sure we don't lock-on to our own vehicle
+            if (vehicle != vehicleOn && !vehicle.outOfHealth) {
+                // Check target type
+                if ((definition.gun.targetType == TargetType.AIRCRAFT && !vehicle.definition.motorized.isAircraft) ||
+                    (definition.gun.targetType == TargetType.GROUND && vehicle.definition.motorized.isAircraft)) {
+                    continue;
+                }
+
+                // Use actual vehicle position for non-isLongRange guns
+                Point3D targetPos = vehicle.position;
+
+                targetVector.set(targetPos).subtract(startPoint);
+                double entityDistance = targetPos.distanceTo(startPoint);
+                
+                // Check distance and angle first (cheap checks)
+                if (entityDistance < smallestDistance) {
+                    // Potential match by distance, check if the entity is inside the cone
+                    normalizedEntityVector.set(targetPos).subtract(startPoint).normalize();
+                    double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
+                    if (targetAngle < coneAngle) {
+                        // Passed cheap checks, now do expensive LOS check
+                        if (world.getBlockHit(startPoint, targetVector) == null) {
+                            smallestDistance = entityDistance;
+                            vehicleTarget = vehicle;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If we found a loaded vehicle, set UUID and return it
+        if (vehicleTarget != null) {
+            targetUUID = vehicleTarget.uniqueUUID;
+            return vehicleTarget;
+        }
+
+        return null;
+    }
+
+    /**
+    /**
+     * Helper method to find a target in global vehicle cache. Client-side only.
+     * This allows guns without radars (handheld weapons) to lock distant targets.
+     */
+    private UUID findTargetInGlobalCache(Point3D startPoint, Point3D normalizedConeVector, double coneAngle, double maxDistance) {
+        UUID closestUUID = null;
+        double smallestDistance = maxDistance;
+
+        // Check global vehicle cache
+        for (EntityManager.GlobalVehicleData vehicleData : world.globalVehicleCache.values()) {
+            // Check target type
+            if ((definition.gun.targetType == TargetType.AIRCRAFT && !vehicleData.isAircraft) ||
+                (definition.gun.targetType == TargetType.GROUND && vehicleData.isAircraft)) {
+                continue;
+            }
+
+            // Don't target ourselves
+            if (vehicleOn != null && vehicleData.uuid.equals(vehicleOn.uniqueUUID)) {
+                continue;
+            }
+            
+            // If the vehicle is loaded, check if it's destroyed or not radar visible
+            EntityVehicleF_Physics loadedVehicle = world.getEntity(vehicleData.uuid);
+            if (loadedVehicle != null) {
+                if (loadedVehicle.outOfHealth || !loadedVehicle.isRadarVisible()) {
+                    continue;
+                }
+            }
+
+            double entityDistance = vehicleData.position.distanceTo(startPoint);
+            if (entityDistance < smallestDistance) {
+                // Potential match by distance, check if the entity is inside the cone
+                normalizedEntityVector.set(vehicleData.position).subtract(startPoint).normalize();
+                double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
+                if (targetAngle < coneAngle) {
+                    smallestDistance = entityDistance;
+                    closestUUID = vehicleData.uuid;
+                }
+            }
+        }
+
+        return closestUUID;
     }
 
     @Override
@@ -1612,27 +1991,57 @@ public class PartGun extends APart {
             case ("gun_muzzleflash"):
                 return new ComputedVariable(this, variable, partialTicks -> firedThisTick && lastMillisecondFired + 25 < System.currentTimeMillis() ? 1 : 0, true);
             case ("gun_lockedon"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null || engineTarget != null ? 1 : 0, false);
+                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null || engineTarget != null || targetUUID != null ? 1 : 0, false);
             case ("gun_lockedon_x"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? entityTarget.getPosition().x : (engineTarget != null ? engineTarget.position.x : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> {
+                    if (entityTarget != null) return entityTarget.getPosition().x;
+                    if (engineTarget != null) return engineTarget.position.x;
+                    if (targetUUID != null) {
+                        Point3D pos = getTargetPositionByUUID(targetUUID);
+                        if (pos != null) return pos.x;
+                    }
+                    return 0;
+                }, false);
             case ("gun_lockedon_y"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? entityTarget.getPosition().y : (engineTarget != null ? engineTarget.position.y : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> {
+                    if (entityTarget != null) return entityTarget.getPosition().y;
+                    if (engineTarget != null) return engineTarget.position.y;
+                    if (targetUUID != null) {
+                        Point3D pos = getTargetPositionByUUID(targetUUID);
+                        if (pos != null) return pos.y;
+                    }
+                    return 0;
+                }, false);
             case ("gun_lockedon_z"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? entityTarget.getPosition().z : (engineTarget != null ? engineTarget.position.z : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> {
+                    if (entityTarget != null) return entityTarget.getPosition().z;
+                    if (engineTarget != null) return engineTarget.position.z;
+                    if (targetUUID != null) {
+                        Point3D pos = getTargetPositionByUUID(targetUUID);
+                        if (pos != null) return pos.z;
+                    }
+                    return 0;
+                }, false);
             case ("gun_lockedon_direction"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? getLockedOnDirection() : (engineTarget != null ? getLockedOnDirection() : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLockedOnDirection(), false);
             case ("gun_lockedon_angle"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? getLockedOnAngle() : (engineTarget != null ? getLockedOnAngle() : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLockedOnAngle(), false);
             case ("gun_lockedon_leadpoint_direction"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? getLeadPointDirection() : (engineTarget != null ? getLeadPointDirection() : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLeadPointDirection(), false);
             case ("gun_lockedon_leadpoint_angle"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? (-Math.toDegrees(Math.atan2(-getLockedOnLeadPoint().y + position.y, Math.hypot(-getLockedOnLeadPoint().z + position.z, -getLockedOnLeadPoint().x + position.x))) + orientation.angles.x) : (engineTarget != null ? (-Math.toDegrees(Math.atan2(-getLockedOnLeadPoint().y + position.y, Math.hypot(-getLockedOnLeadPoint().z + position.z, -getLockedOnLeadPoint().x + position.x))) + orientation.angles.x) : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> {
+                    Point3D leadPoint = getLockedOnLeadPoint();
+                    if (leadPoint != null) {
+                        return -Math.toDegrees(Math.atan2(-leadPoint.y + position.y, Math.hypot(-leadPoint.z + position.z, -leadPoint.x + position.x))) + orientation.angles.x;
+                    }
+                    return 0;
+                }, false);
             case ("gun_lockedon_distance"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? entityTarget.getPosition().distanceTo(position) : (engineTarget != null ? engineTarget.position.distanceTo(position) : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLockedOnDistance(), false);
             case ("gun_lockedon_leadangle_x"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? (getLeadPointDirection() - getLockedOnDirection()) : (engineTarget != null ? (getLeadPointDirection() - getLockedOnDirection()) : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLeadPointDirection() - getLockedOnDirection(), false);
             case ("gun_lockedon_leadangle_y"):
-                return new ComputedVariable(this, variable, partialTicks -> entityTarget != null ? getLeadAngleY() : (engineTarget != null ? getLeadAngleY() : 0), false);
+                return new ComputedVariable(this, variable, partialTicks -> getLeadAngleY(), false);
             case ("gun_pitch"):
                 return new ComputedVariable(this, variable, partialTicks -> partialTicks != 0 ? prevInternalOrientation.angles.x + (internalOrientation.angles.x - prevInternalOrientation.angles.x) * partialTicks : internalOrientation.angles.x, true);
             case ("gun_yaw"):
@@ -1648,6 +2057,7 @@ public class PartGun extends APart {
             case ("gun_windup_rotation"):
                 return new ComputedVariable(this, variable, partialTicks -> windupRotation, false);
             case ("gun_windup_complete"):
+
                 return new ComputedVariable(this, variable, partialTicks -> windupTimeCurrent == definition.gun.windupTime ? 1 : 0, false);
             case ("gun_reload"):
                 return new ComputedVariable(this, variable, partialTicks -> isReloading ? 1 : 0, false);
@@ -1681,6 +2091,7 @@ public class PartGun extends APart {
                 if (variable.startsWith("gun_ammo_") && variable.endsWith("_loaded")) {
                     final int index = Integer.parseInt(variable.substring("gun_ammo_".length(), "gun_ammo_".length() + 1));
                     return new ComputedVariable(this, variable, partialTicks -> loadedBulletCount >= index ? 1 : 0, false);
+
                 } else {
                     return super.createComputedVariable(variable, createDefaultIfNotPresent);
                 }
@@ -1689,6 +2100,7 @@ public class PartGun extends APart {
 
     @Override
     public String getRawTextVariableValue(JSONText textDef, float partialTicks) {
+
         if (textDef.variableName.equals("gun_lockedon_name")) {
             return entityTarget != null ? entityTarget.getName() : (engineTarget != null ? engineTarget.masterEntity.toString() : "");
         }

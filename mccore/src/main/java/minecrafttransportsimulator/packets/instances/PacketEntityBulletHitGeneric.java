@@ -58,7 +58,12 @@ public class PacketEntityBulletHitGeneric extends APacketBase {
 
     @Override
     public void handle(AWrapperWorld world) {
-        RotationMatrix orientation = new RotationMatrix().setToAngles(orientationAngles);
-        EntityBullet.performGenericHitLogic(world.getBulletGun(gunID), bulletNumber, position, orientation, hitSide, hitType);
+        PartGun gun = world.getBulletGun(gunID);
+        //Gun may be null if it hasn't been registered yet (e.g., chunk loading delays).
+        //performGenericHitLogic handles this, but we check here to avoid unnecessary object creation.
+        if (gun != null) {
+            RotationMatrix orientation = new RotationMatrix().setToAngles(orientationAngles);
+            EntityBullet.performGenericHitLogic(gun, bulletNumber, position, orientation, hitSide, hitType);
+        }
     }
 }

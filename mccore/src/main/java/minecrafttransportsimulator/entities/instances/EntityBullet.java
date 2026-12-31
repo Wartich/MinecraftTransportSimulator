@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
 
 import minecrafttransportsimulator.baseclasses.BlockHitResult;
 import minecrafttransportsimulator.baseclasses.BoundingBox;
@@ -28,6 +29,7 @@ import minecrafttransportsimulator.mcinterface.AWrapperWorld;
 import minecrafttransportsimulator.mcinterface.IWrapperEntity;
 import minecrafttransportsimulator.mcinterface.IWrapperPlayer;
 import minecrafttransportsimulator.mcinterface.InterfaceManager;
+import minecrafttransportsimulator.packets.components.PacketRadarSync;
 import minecrafttransportsimulator.packets.instances.PacketEntityBulletHitBlock;
 import minecrafttransportsimulator.packets.instances.PacketEntityBulletHitExternalEntity;
 import minecrafttransportsimulator.packets.instances.PacketEntityBulletHitGeneric;
@@ -74,6 +76,7 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
     private Point3D normalizedEntityVector = new Point3D();
     private PartEngine engineTargeted;
     private IWrapperEntity externalEntityTargeted;
+    private UUID targetUUID;  //UUID of target vehicle, used for tracking beyond render distance
     public HitType lastHit;
     public Axis sideHit;
     private BlockHitResult hitBlock;
@@ -134,6 +137,45 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
         displayDebugMessage("LOCKON ENTITY " + externalEntityTargeted.getName() + " @ " + externalEntityTargeted.getPosition());
     }
 
+    /**
+     * UUID target for vehicles beyond render distance.
+     * Used when gun has targetUUID but no loaded entity.
+     **/
+    public EntityBullet(Point3D position, Point3D motion, RotationMatrix orientation, PartGun gun, int bulletNumber, UUID targetUUID) {
+        this(position, motion, orientation, gun, bulletNumber);
+        this.targetUUID = targetUUID;
+        // Try to get initial position from radar stubs or loaded entity
+        Point3D initialTargetPos = gun.getTargetPositionByUUID(targetUUID);
+        if (initialTargetPos != null) {
+            this.targetPosition = initialTargetPos;
+            // Register missile in target's missilesIncoming list
+            EntityVehicleF_Physics targetVehicle = gun.world.getEntity(targetUUID);
+            if (targetVehicle != null) {
+                targetVehicle.missilesIncoming.add(this);
+            }
+            displayDebugMessage("LOCKON UUID " + targetUUID + " @ " + targetPosition);
+        }
+    }
+
+    /**
+     * UUID target with pre-known position for vehicles beyond render distance.
+     * Used when gun has targetUUID and we already have the position (from server).
+     * This ensures bullets can lock on even when the target entity isn't loaded on client.
+     **/
+    public EntityBullet(Point3D position, Point3D motion, RotationMatrix orientation, PartGun gun, int bulletNumber, UUID targetUUID, Point3D targetPos) {
+        this(position, motion, orientation, gun, bulletNumber);
+        this.targetUUID = targetUUID;
+        if (targetPos != null) {
+            this.targetPosition = targetPos.copy();
+            // Register missile in target's missilesIncoming list
+            EntityVehicleF_Physics targetVehicle = gun.world.getEntity(targetUUID);
+            if (targetVehicle != null) {
+                targetVehicle.missilesIncoming.add(this);
+            }
+            displayDebugMessage("LOCKON UUID " + targetUUID + " @ " + targetPosition);
+        }
+    }
+
     @Override
     public void update() {
         super.update();
@@ -171,6 +213,45 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
             displayDebugMessage("OUTSIDE OF WORLD");
             remove();
             return;
+        }
+
+        //Self-sync for isLongRange bullets on server
+        //This allows bullets to be visible to all clients in range, not just those with radar
+        //All isLongRange bullets self-sync for consistency and simplicity
+        if (!world.isClient() && definition.bullet.isLongRange) {
+            //Determine sync rate based on distance to target
+            //Within 512 blocks of target: sync every tick for smooth visuals
+            //Beyond 512 blocks: sync every 20 ticks to save bandwidth
+            boolean closeToTarget = false;
+            if (targetPosition != null) {
+                double distanceToTarget = position.distanceTo(targetPosition);
+                closeToTarget = distanceToTarget < 512;
+            }
+            
+            boolean shouldSync = closeToTarget || (ticksExisted % 20 == 0);
+            
+            if (shouldSync) {
+                //Self-sync to all clients so they can see it
+                List<PacketRadarSync.MissileLockData> bulletData = new ArrayList<>();
+                orientation.convertToAngles();
+                bulletData.add(new PacketRadarSync.MissileLockData(
+                    uniqueUUID,
+                    position.copy(),
+                    motion.copy(),
+                    new RotationMatrix().set(orientation),
+                    targetDistance,
+                    gun.lastLoadedBullet,
+                    ticksExisted,
+                    lastHit,
+                    sideHit
+                ));
+                
+                //Send to all clients within 1024 blocks
+                //Use a dummy UUID for the "radar entity" since this is bullet-initiated
+                InterfaceManager.packetInterface.sendToAllClients(
+                    PacketRadarSync.createBulletSyncPacket(uniqueUUID, position, bulletData)
+                );
+            }
         }
 
         //If we are waiting on an action packet from the server, don't do any updates and just hold for packet or expire timer.
@@ -224,12 +305,38 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
                             if (gun.engineTarget == null) {
                                 targetPosition = null;
                             }
+                            //For isLongRange bullets, use radar target position (with offset/animations)
+                            //For non-isLongRange bullets, use actual vehicle position
+                            if (definition.bullet.isLongRange && engineTargeted.vehicleOn != null) {
+                                Point3D radarPos = engineTargeted.vehicleOn.getRadarTargetPosition();
+                                if (radarPos != null && targetPosition != null) {
+                                    targetPosition.set(radarPos);
+                                }
+                            }
                             //Don't need to update the position variable for engines, as it auto-syncs.
                             //Do need to check if the engine is still warm and valid, however.
                             if (!engineTargeted.isValid) {// || engineTargeted.temp <= PartEngine.COLD_TEMP){
-                                engineTargeted.vehicleOn.missilesIncoming.remove(this);
+                                if (engineTargeted.vehicleOn != null) {
+                                    engineTargeted.vehicleOn.missilesIncoming.remove(this);
+                                }
                                 engineTargeted = null;
                                 targetPosition = null;
+                            }
+                        } else if (targetUUID != null) {
+                            // Tracking by UUID - check if gun still has this target
+                            if (gun.targetUUID == null || !gun.targetUUID.equals(targetUUID)) {
+                                targetUUID = null;
+                                targetPosition = null;
+                            } else {
+                                // Update position from gun's tracking
+                                // For isLongRange bullets, this uses radar target position via gun's method
+                                Point3D newPos = gun.getTargetPositionByUUID(targetUUID);
+                                if (newPos != null && targetPosition != null) {
+                                    targetPosition.set(newPos);
+                                } else {
+                                    targetUUID = null;
+                                    targetPosition = null;
+                                }
                             }
                         }
                         break;
@@ -253,21 +360,86 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
                             }
                         } else if (engineTargeted != null) {
                             normalizedConeVector.set(searchVector).normalize();
-                            normalizedEntityVector.set(engineTargeted.vehicleOn.position).subtract(startPoint).normalize();
-                            double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
-                            //Don't need to update the position variable for engines, as it auto-syncs.
-                            //Do need to check if the engine is still warm and valid, however.
-                            if (!engineTargeted.isValid || targetAngle > coneAngle || world.getBlockHit(startPoint, targetPosition) != null || targetPosition.distanceTo(position) > definition.bullet.seekerRange) {// || engineTargeted.temp <= PartEngine.COLD_TEMP){
-                                engineTargeted.vehicleOn.missilesIncoming.remove(this);
+                            //For isLongRange bullets, use radar target position for line-of-sight check
+                            Point3D enginePos = null;
+                            if (engineTargeted.vehicleOn != null) {
+                                enginePos = definition.bullet.isLongRange ? engineTargeted.vehicleOn.getRadarTargetPosition() : engineTargeted.vehicleOn.position;
+                            }
+                            if (enginePos == null) {
+                                // Lost target
+                                if (engineTargeted.vehicleOn != null) {
+                                    engineTargeted.vehicleOn.missilesIncoming.remove(this);
+                                }
                                 engineTargeted = null;
                                 targetPosition = null;
+                            } else {
+                                normalizedEntityVector.set(enginePos).subtract(startPoint).normalize();
+                                double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
+                                //Don't need to update the position variable for engines, as it auto-syncs.
+                                //Do need to check if the engine is still warm and valid, however.
+                                if (!engineTargeted.isValid || targetAngle > coneAngle || world.getBlockHit(startPoint, targetPosition) != null || targetPosition.distanceTo(position) > definition.bullet.seekerRange) {// || engineTargeted.temp <= PartEngine.COLD_TEMP){
+                                    if (engineTargeted.vehicleOn != null) {
+                                        engineTargeted.vehicleOn.missilesIncoming.remove(this);
+                                    }
+                                    engineTargeted = null;
+                                    targetPosition = null;
+                                }
+                            }
+                        } else if (targetUUID != null) {
+                            // Tracking by UUID - can track beyond render distance
+                            // Need to check seeker parameters for ACTIVE guidance
+                            normalizedConeVector.set(searchVector).normalize();
+                            
+                            // Get target position
+                            Point3D targetPos = null;
+                            EntityVehicleF_Physics loadedVehicle = world.getEntity(targetUUID);
+                            if (loadedVehicle != null && !loadedVehicle.outOfHealth) {
+                                // For isLongRange bullets, use radar target position
+                                // For non-isLongRange bullets, use actual position
+                                targetPos = definition.bullet.isLongRange ? loadedVehicle.getRadarTargetPosition() : loadedVehicle.position;
+                            } else {
+                                // Use gun's tracking (radar stubs on client)
+                                targetPos = gun.getTargetPositionByUUID(targetUUID);
+                            }
+                            
+                            if (targetPos == null) {
+                                // Lost target
+                                targetUUID = null;
+                                targetPosition = null;
+                            } else {
+                                // Check seeker parameters - can we still see the target?
+                                normalizedEntityVector.set(targetPos).subtract(startPoint).normalize();
+                                double targetAngle = Math.abs(Math.toDegrees(Math.acos(normalizedConeVector.dotProduct(normalizedEntityVector, false))));
+                                double distanceToTarget = targetPos.distanceTo(position);
+                                
+                                // Check if target is within seeker cone, range, and line of sight
+                                if (targetAngle > coneAngle || distanceToTarget > definition.bullet.seekerRange || world.getBlockHit(startPoint, targetPos) != null) {
+                                    // Lost lock - target outside seeker parameters
+                                    // Use cached loadedVehicle to avoid redundant entity lookup
+                                    if (loadedVehicle != null) {
+                                        loadedVehicle.missilesIncoming.remove(this);
+                                    }
+                                    // Also try to get and clean up from server-side list if on server
+                                    // This ensures cleanup even when vehicle is beyond client render distance
+                                    if (!world.isClient()) {
+                                        EntityVehicleF_Physics serverVehicle = world.getEntity(targetUUID);
+                                        if (serverVehicle != null) {
+                                            serverVehicle.missilesIncoming.remove(this);
+                                        }
+                                    }
+                                    targetUUID = null;
+                                    targetPosition = null;
+                                } else {
+                                    // Still locked, update position
+                                    targetPosition.set(targetPos);
+                                }
                             }
                         }
                         break;
                     }
                 }
 
-                if (targetPosition != null) {
+                 if (targetPosition != null) {
                     //Get the angular delta between us and our target, in our local orientation coordinates.
                     if (targetVector == null) {
                         targetVector = new Point3D();
@@ -277,6 +449,22 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
                         targetVector.set(targetPosition).addScaled(engineTargeted.vehicleOn.motion, (engineTargeted.vehicleOn.speedFactor / 20D) * ticksToTarget).subtract(position).reOrigin(orientation).getAngles(true);
                     } else if (externalEntityTargeted != null && (gun.definition.gun.targetType == TargetType.ALL || gun.definition.gun.targetType == TargetType.SOFT)) {
                         targetVector.set(targetPosition).addScaled(externalEntityTargeted.getVelocity(), (externalEntityTargeted.getVelocity().length() / 20D) * ticksToTarget).subtract(position).reOrigin(orientation).getAngles(true);
+                    } else if (targetUUID != null && (gun.definition.gun.targetType == TargetType.ALL || gun.definition.gun.targetType == TargetType.AIRCRAFT || gun.definition.gun.targetType == TargetType.GROUND)) {
+                        // For UUID targets (isLongRange), get motion vector and speedFactor from gun's radar tracking
+                        Point3D targetMotion = gun.getTargetMotionByUUID(targetUUID);
+                        if (targetMotion != null) {
+                            // Get speedFactor - try loaded vehicle first, fallback to default
+                            double targetSpeedFactor = 0.35D;
+                            EntityVehicleF_Physics targetVehicle = gun.world.getEntity(targetUUID);
+                            if (targetVehicle != null) {
+                                targetSpeedFactor = targetVehicle.speedFactor;
+                            }
+                            // Use same formula as engineTargeted: motion scaled by (speedFactor / 20) * ticksToTarget
+                            targetVector.set(targetPosition).addScaled(targetMotion, (targetSpeedFactor / 20D) * ticksToTarget).subtract(position).reOrigin(orientation).getAngles(true);
+                        } else {
+                            // Fallback if motion not available
+                            targetVector.set(targetPosition).subtract(position).reOrigin(orientation).getAngles(true);
+                        }
                     } else {
                         targetVector.set(targetPosition).subtract(position).reOrigin(orientation).getAngles(true);
                     }
@@ -319,7 +507,11 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
             //Long-range bullets and those fired by NPCs do checks on server only, all others do so on clients.
             //We only do client checks on the primary client, not all clients.
             if (((definition.bullet.isLongRange || !(gun.lastController instanceof IWrapperPlayer)) ^ world.isClient()) && (!world.isClient() || InterfaceManager.clientInterface.getClientPlayer().getID().equals(gun.lastController.getID()))) {
-                //Now that we have an accurate motion, check for collisions.
+                //Skip collision checks if chunks aren't loaded to prevent TPS spikes from async chunk loading.
+                //This can happen on server-side for long-range bullets that travel far from loaded chunks.
+                //Can be overridden with unloadedCollisionCheck for artillery (at performance cost).
+                if (world.isClient() || definition.bullet.unloadedCollisionCheck || (world.chunkLoaded(position) && world.chunkLoaded(position.copy().add(motion)))) {
+                    //Now that we have an accurate motion, check for collisions.
                 //First get a damage object to try to attack entities with.
                 double amount = definition.bullet.isHeat ? definition.bullet.damage : (velocity / initialVelocity) * definition.bullet.damage * ConfigSystem.settings.damage.bulletDamageFactor.value * ConfigSystem.settings.damage.packBulletDamageFactors.value.get(gun.lastLoadedBullet.definition.packID);
                 Damage damage = new Damage(gun, boundingBox, amount);
@@ -553,6 +745,7 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
                         return;
                     }
                 }
+                }
             }
 
             //Add our updated motion to the position last so we can damage on the first update tick.
@@ -574,6 +767,12 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
         }
         if (engineTargeted != null) {
             engineTargeted.vehicleOn.missilesIncoming.remove(this);
+        }
+        if (targetUUID != null) {
+            EntityVehicleF_Physics targetVehicle = world.getEntity(targetUUID);
+            if (targetVehicle != null) {
+                targetVehicle.missilesIncoming.remove(this);
+            }
         }
     }
 
@@ -612,6 +811,12 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
     }
 
     public static void performBlockHitLogic(PartGun gun, int bulletNumber, Point3D blockPosition, Axis blockSide) {
+        //Gun may be null if it hasn't been registered yet (e.g., chunk loading delays).
+        //In this case, just skip the hit logic as we can't determine bullet properties.
+        if (gun == null) {
+            return;
+        }
+
         //This is for block state-changes.  Particles and animations are handled in generic.
         if (!gun.world.isClient()) {
             InterfaceManager.packetInterface.sendToAllClients(new PacketEntityBulletHitBlock(gun, bulletNumber, blockPosition, blockSide));
@@ -642,6 +847,12 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
     }
 
     public static void performGenericHitLogic(PartGun gun, int bulletNumber, Point3D position, Axis hitSide, HitType hitType) {
+        //Gun may be null if it hasn't been registered yet (e.g., chunk loading delays).
+        //In this case, just skip the hit logic as we can't determine bullet properties.
+        if (gun == null) {
+            return;
+        }
+
         EntityBullet bullet = gun.world.getBullet(gun.uniqueUUID, bulletNumber);
         performGenericHitLogic(gun, bulletNumber, position, bullet != null ? bullet.orientation : new RotationMatrix(), hitSide, hitType);
     }
@@ -698,6 +909,28 @@ public class EntityBullet extends AEntityD_Definable<JSONBullet> {
             bullet.lastHit = hitType;
             bullet.sideHit = hitSide;
             bullet.impactDespawnTimer = bullet.definition.bullet.impactDespawnTime;
+
+            //If this is an isLongRange bullet, send immediate sync for hit state
+            //This ensures ghost bullets on clients show hit animations instantly
+            if (!bullet.world.isClient() && bullet.definition.bullet.isLongRange) {
+                //Send immediate sync with hit data
+                List<PacketRadarSync.MissileLockData> bulletData = new ArrayList<>();
+                bullet.orientation.convertToAngles();
+                bulletData.add(new PacketRadarSync.MissileLockData(
+                    bullet.uniqueUUID,
+                    bullet.position.copy(),
+                    bullet.motion.copy(),
+                    new RotationMatrix().set(bullet.orientation),
+                    bullet.targetDistance,
+                    gun.lastLoadedBullet,
+                    bullet.ticksExisted,
+                    bullet.lastHit,
+                    bullet.sideHit
+                ));
+                InterfaceManager.packetInterface.sendToAllClients(
+                    PacketRadarSync.createBulletSyncPacket(bullet.uniqueUUID, bullet.position, bulletData)
+                );
+            }
 
             //If we are on the client, do one last particle check.
             //This lets systems query the blocks we hit before the server adjusts them the next tick.

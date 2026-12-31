@@ -188,6 +188,10 @@ public class EntityVehicleF_Physics extends AEntityVehicleE_Powered {
         if (!world.isClient() && controllerCount == 0 && mouseAimControlVar.isActive) {
             mouseAimControlVar.setActive(false, true);
         }
+        
+        //Clean up invalid missiles from missilesIncoming list
+        missilesIncoming.removeIf(missile -> !missile.isValid);
+        
         world.endProfiling();
     }
 
@@ -831,7 +835,8 @@ public class EntityVehicleF_Physics extends AEntityVehicleE_Powered {
             case ("heading"):
                 return new ComputedVariable(this, variable, partialTicks -> {
                     double heading = -orientation.angles.y;
-                    if (ConfigSystem.client.controlSettings.north360.value)
+                    // Only access client config on client side
+                    if (world.isClient() && ConfigSystem.client != null && ConfigSystem.client.controlSettings.north360.value)
                         heading += 180;
                     while (heading < 0)
                         heading += 360;
@@ -960,11 +965,11 @@ public class EntityVehicleF_Physics extends AEntityVehicleE_Powered {
             case ("beacon_distance"):
                 return new ComputedVariable(this, variable, partialTicks -> selectedBeacon != null ? Math.hypot(-selectedBeacon.position.z + position.z,-selectedBeacon.position.x + position.x) : 0, false);
             case ("radar_detected"):
-                return new ComputedVariable(this, variable, partialTicks -> radarsTracking.isEmpty() ? 0 : 1, false);
+                return new ComputedVariable(this, variable, partialTicks -> isBeingTrackedByRadar() ? 1 : 0, false);
             case ("missile_incoming"):
-                return new ComputedVariable(this, variable, partialTicks -> missilesIncoming.isEmpty() ? 0 : 1, false);
+                return new ComputedVariable(this, variable, partialTicks -> !missilesIncoming.isEmpty() || (world.isClient() && !missilesIncomingStubs.isEmpty()) ? 1 : 0, false);
             case ("missile_lockedonto"):
-                return new ComputedVariable(this, variable, partialTicks -> gunsLockedOn.isEmpty() ? 0 : 1, false);
+                return new ComputedVariable(this, variable, partialTicks -> world.isClient() ? (gunsLockedOnCount > 0 ? 1 : 0) : (!gunsLockedOn.isEmpty() || reportedGunsLockedOn > 0 ? 1 : 0), false);
             default: {
                 //Missile incoming variables.
                 //Variable is in the form of missile_X_variablename.
@@ -972,13 +977,33 @@ public class EntityVehicleF_Physics extends AEntityVehicleE_Powered {
                     final String missileVariable = variable.substring(variable.lastIndexOf("_") + 1);
                     final int missileNumber = ComputedVariable.getVariableNumber(variable.replaceAll("\\D", ""));
                     return new ComputedVariable(this, variable, partialTicks -> {
+                        //Use actual missiles when loaded, fall back to stubs for long-range.
                         if (missilesIncoming.size() > missileNumber) {
                             switch (missileVariable) {
                                 case ("distance"):
                                     return missilesIncoming.get(missileNumber).targetDistance;
                                 case ("direction"): {
                                     Point3D missilePos = missilesIncoming.get(missileNumber).position;
-                                    return Math.toDegrees(Math.atan2(-missilePos.z + position.z, -missilePos.x + position.x)) + 90 + orientation.angles.y;
+                                    double delta = Math.toDegrees(Math.atan2(-missilePos.z + position.z, -missilePos.x + position.x)) + 90 + orientation.angles.y;
+                                    while (delta < -180)
+                                        delta += 360;
+                                    while (delta > 180)
+                                        delta -= 360;
+                                    return delta;
+                                }
+                            }
+                        } else if (world.isClient() && missilesIncomingStubs.size() > missileNumber) {
+                            switch (missileVariable) {
+                                case ("distance"):
+                                    return missilesIncomingStubs.get(missileNumber).trackingData;
+                                case ("direction"): {
+                                    Point3D missilePos = missilesIncomingStubs.get(missileNumber).position;
+                                    double delta = Math.toDegrees(Math.atan2(-missilePos.z + position.z, -missilePos.x + position.x)) + 90 + orientation.angles.y;
+                                    while (delta < -180)
+                                        delta += 360;
+                                    while (delta > 180)
+                                        delta -= 360;
+                                    return delta;
                                 }
                             }
                         }
@@ -994,23 +1019,48 @@ public class EntityVehicleF_Physics extends AEntityVehicleE_Powered {
                         final int radarNumber = Integer.parseInt(parsedVariable[1]) - 1;
                         switch (parsedVariable[2]) {
                             case ("detected"):
-                                return new ComputedVariable(this, variable, partialTicks -> radarsTracking.size() > radarNumber ? 1 : 0, false);
+                                return new ComputedVariable(this, variable, partialTicks -> {
+                                    //Use actual radars when loaded, fall back to stubs on client.
+                                    if (radarsTracking.size() > radarNumber) {
+                                        return 1;
+                                    } else if (world.isClient() && radarsTrackingStubs.size() > radarNumber) {
+                                        return 1;
+                                    }
+                                    return 0;
+                                }, false);
                             case ("distance"):
-                                return new ComputedVariable(this, variable, partialTicks -> radarsTracking.size() > radarNumber ? radarsTracking.get(radarNumber).position.distanceTo(position) : 0, false);
+                                return new ComputedVariable(this, variable, partialTicks -> {
+                                    //Use actual radars when loaded, fall back to stubs on client.
+                                    if (radarsTracking.size() > radarNumber) {
+                                        return radarsTracking.get(radarNumber).position.distanceTo(position);
+                                    } else if (world.isClient() && radarsTrackingStubs.size() > radarNumber) {
+                                        return radarsTrackingStubs.get(radarNumber).position.distanceTo(position);
+                                    }
+                                    return 0;
+                                }, false);
                             case ("direction"): {
                                 return new ComputedVariable(this, variable, partialTicks -> {
-                                    if(radarsTracking.size() > radarNumber) {
+                                    //Use actual radars when loaded, fall back to stubs on client.
+                                    double delta = 0;
+                                    if (radarsTracking.size() > radarNumber) {
                                         Point3D entityPos = radarsTracking.get(radarNumber).position;
-                                        return Math.toDegrees(Math.atan2(-entityPos.z + position.z, -entityPos.x + position.x)) + 90 + orientation.angles.y;   
-                                    }else {
-                                        return 0;
+                                        delta = Math.toDegrees(Math.atan2(-entityPos.z + position.z, -entityPos.x + position.x)) + 90 + orientation.angles.y;
+                                    } else if (world.isClient() && radarsTrackingStubs.size() > radarNumber) {
+                                        Point3D entityPos = radarsTrackingStubs.get(radarNumber).position;
+                                        delta = Math.toDegrees(Math.atan2(-entityPos.z + position.z, -entityPos.x + position.x)) + 90 + orientation.angles.y;
                                     }
+                                    //Wrap angle to -180 to 180 range
+                                    while (delta < -180)
+                                        delta += 360;
+                                    while (delta > 180)
+                                        delta -= 360;
+                                    return delta;
                                 }, false);
                             }
                         }
                     }else if(parsedVariable.length == 4) {
                         //Outbound radar found, do logic.
-                        final List<EntityVehicleF_Physics> radarList;
+                        final List<AEntityB_Existing> radarList;
                         switch (parsedVariable[1]) {
                             case ("aircraft"): {
                                 radarList = aircraftOnRadar;

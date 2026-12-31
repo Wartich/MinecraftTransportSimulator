@@ -74,6 +74,9 @@ public abstract class AEntityVehicleE_Powered extends AEntityVehicleD_Moving {
     public final List<AEntityD_Definable<?>> radarsTracking = new ArrayList<>();
     public final List<PartGun> gunsLockedOn = new ArrayList<>();
 
+    //Client-reported lockon count for isLongRange guns (target may not be loaded on server)
+    public int reportedGunsLockedOn = 0;
+
     public AEntityVehicleE_Powered(AWrapperWorld world, IWrapperPlayer placingPlayer, ItemVehicle item, IWrapperNBT data) {
         super(world, placingPlayer, item, data);
 
@@ -200,7 +203,9 @@ public abstract class AEntityVehicleE_Powered extends AEntityVehicleD_Moving {
 
         //Check to make sure we are still being tracked.
         radarsTracking.removeIf(tracker -> !tracker.isValid || (!tracker.aircraftOnRadar.contains(this) && !tracker.groundersOnRadar.contains(this)));
-        gunsLockedOn.removeIf(gun -> !gun.isValid || gun.engineTarget == null || gun.engineTarget.vehicleOn != this);
+        gunsLockedOn.removeIf(gun -> !gun.isValid || 
+            (gun.definition.gun.isLongRange && (gun.targetUUID == null || !gun.targetUUID.equals(uniqueUUID))) ||
+            (!gun.definition.gun.isLongRange && (gun.engineTarget == null || gun.engineTarget.vehicleOn != this)));
 
         //If we are supposed to de-spawn, do so.
         if (outOfHealth && ConfigSystem.settings.general.vehicleDeathDespawnTime.value > 0) {
